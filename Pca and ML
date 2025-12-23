@@ -1,0 +1,279 @@
+# SVM, PCA Method etc method add the Socio economic factor
+# KOLKATA URBAN FLOOD VULNERABILITY MODELLING
+# CRS + PCA + ML + BUILT-UP + ML TIFFs + VULNERABILITY MAPS
+# + FACTOR CONTRIBUTION + TABLE-3 & TABLE-4
+# (Hydrology-style COMPLETE PIPELINE)
+# ============================================================
+
+import os
+import numpy as np
+import pandas as pd
+import geopandas as gpd
+import rasterio
+from rasterio.warp import reproject, Resampling
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
+from sklearn.model_selection import train_test_split
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.svm import SVC
+from sklearn.metrics import (
+    accuracy_score, roc_auc_score, precision_score,
+    recall_score, confusion_matrix
+)
+
+# ------------------------------------------------------------
+# PATHS
+# ------------------------------------------------------------
+BASE = r"folder"
+DATASET = r"dataset"
+OUT_DIR = r"outputs"
+os.makedirs(OUT_DIR, exist_ok=True)
+
+DEM_REF = f"{DATASET}/Kolkata_DEM_20km.tif"
+flood_csv = f"{BASE}/kolkata_data.csv"
+nonflood_csv = f"{BASE}/kolkata_nonflood.csv"
+
+# ------------------------------------------------------------
+# INPUT RASTERS (BUILT-UP INCLUDED)
+# ------------------------------------------------------------
+rasters = {
+    "elevation": "Kolkata_DEM_20km.tif",
+    "slope": "Kolkata_Slope_20km.tif",
+    "curvature": "Kolkata_Curvature_20km.tif",
+    "tpi": "Kolkata_TPI.tif",
+    "twi": "Kolkata_TWI.tif",
+    "drainage_density": "Kolkata_20km_DrainageDensity.tif",
+    "dist_river": "Kolkata_Distance_To_Rivers_20km.tif",
+    "population": "Kolkata_Population_Density.tif",
+    "runoff": "India_Runoff_Tile_10.tif",
+    "lulc": "45Q_20240101-20241231.tif",
+    "builtup": "Kolkata_Builtup_WorldCover.tif"
+}
+
+# ------------------------------------------------------------
+# 1. LOAD DEM AS REFERENCE
+# ------------------------------------------------------------
+with rasterio.open(DEM_REF) as ref:
+    ref_meta = ref.meta.copy()
+    ref_transform = ref.transform
+    ref_crs = ref.crs
+    ref_shape = ref.shape
+    pixel_area = abs(ref_transform[0] * ref_transform[4])  # m²
+
+# ------------------------------------------------------------
+# 2. SAFE ALIGNMENT FUNCTION
+# ------------------------------------------------------------
+def align_to_dem(src_path, out_path, categorical=False):
+    with rasterio.open(src_path) as src:
+        dst = np.full(ref_shape, np.nan, dtype=np.float32)
+
+        reproject(
+            source=rasterio.band(src, 1),
+            destination=dst,
+            src_transform=src.transform,
+            src_crs=src.crs,
+            dst_transform=ref_transform,
+            dst_crs=ref_crs,
+            resampling=Resampling.nearest if categorical else Resampling.bilinear,
+            init_dest_nodata=True
+        )
+
+        meta = ref_meta.copy()
+        meta.update(dtype="float32", nodata=np.nan, count=1)
+
+        with rasterio.open(out_path, "w", **meta) as dstf:
+            dstf.write(dst, 1)
+
+# ------------------------------------------------------------
+# 3. ALIGN ALL RASTERS
+# ------------------------------------------------------------
+aligned = {}
+for k, f in rasters.items():
+    out = f"{OUT_DIR}/{k}_aligned.tif"
+    align_to_dem(
+        f"{DATASET}/{f}",
+        out,
+        categorical=(k in ["lulc", "builtup"])
+    )
+    aligned[k] = out
+    print(f"Aligned: {k}")
+
+# ------------------------------------------------------------
+# 4. LOAD FLOOD / NON-FLOOD POINTS
+# ------------------------------------------------------------
+df = pd.concat([
+    pd.read_csv(flood_csv).assign(label=1),
+    pd.read_csv(nonflood_csv).assign(label=0)
+])
+
+gdf = gpd.GeoDataFrame(
+    df,
+    geometry=gpd.points_from_xy(df.longitude, df.latitude),
+    crs="EPSG:4326"
+).to_crs(ref_crs)
+
+# ------------------------------------------------------------
+# 5. EXTRACT RASTER VALUES AT POINTS
+# ------------------------------------------------------------
+def extract_values(gdf, raster):
+    vals = []
+    with rasterio.open(raster) as src:
+        band = src.read(1)
+        for g in gdf.geometry:
+            try:
+                r, c = src.index(g.x, g.y)
+                vals.append(band[r, c])
+            except:
+                vals.append(np.nan)
+    return vals
+
+for k, r in aligned.items():
+    gdf[k] = extract_values(gdf, r)
+
+features = list(aligned.keys())
+gdf = gdf.dropna(subset=features)
+
+X = gdf[features].values          # ORIGINAL VARIABLES
+y = gdf["label"].values
+
+# ------------------------------------------------------------
+# 6. PCA (FIT ON POINT DATA)
+# ------------------------------------------------------------
+scaler = StandardScaler()
+X_std = scaler.fit_transform(X)
+
+pca = PCA(n_components=6)
+X_pca = pca.fit_transform(X_std)
+
+# ------------------------------------------------------------
+# 7. EXPORT PCA RASTERS (PC1–PC6)
+# ------------------------------------------------------------
+stack = np.stack([rasterio.open(aligned[f]).read(1) for f in features], axis=-1)
+flat = stack.reshape(-1, stack.shape[-1])
+valid = ~np.isnan(flat).any(axis=1)
+
+flat_std = np.zeros_like(flat, dtype=np.float32)
+flat_std[valid] = scaler.transform(flat[valid])
+
+flat_pca = np.full((flat.shape[0], 6), np.nan, dtype=np.float32)
+flat_pca[valid] = pca.transform(flat_std[valid])
+
+pca_stack = flat_pca.reshape(ref_shape[0], ref_shape[1], 6)
+
+for i in range(6):
+    with rasterio.open(f"{OUT_DIR}/PCA_PC{i+1}.tif", "w", **ref_meta) as dst:
+        dst.write(pca_stack[:, :, i], 1)
+
+# ------------------------------------------------------------
+# 8. TRAIN–TEST SPLIT
+# ------------------------------------------------------------
+Xtr, Xte, ytr, yte = train_test_split(
+    X_pca, y, test_size=0.3, random_state=42, stratify=y
+)
+
+# ------------------------------------------------------------
+# 9. ML MODELS
+# ------------------------------------------------------------
+models = {
+    "LDA": LinearDiscriminantAnalysis(),
+    "LR": LogisticRegression(max_iter=1000),
+    "CART": DecisionTreeClassifier(max_depth=5, random_state=42),
+    "SVM": SVC(probability=True)
+}
+
+def compute_metrics(y_true, y_pred, y_prob):
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
+    return {
+        "Accuracy(%)": accuracy_score(y_true, y_pred) * 100,
+        "Specificity(%)": tn / (tn + fp) * 100,
+        "Sensitivity(%)": recall_score(y_true, y_pred) * 100,
+        "Precision(%)": precision_score(y_true, y_pred) * 100,
+        "ROC_AUC": roc_auc_score(y_true, y_prob)
+    }
+
+train_rows, test_rows = [], []
+
+# ------------------------------------------------------------
+# 10. TRAIN ML + EXPORT PROBABILITY TIFFS
+# ------------------------------------------------------------
+for name, model in models.items():
+    model.fit(Xtr, ytr)
+
+    # Training
+    train_rows.append({
+        "Model": name,
+        **compute_metrics(
+            ytr,
+            model.predict(Xtr),
+            model.predict_proba(Xtr)[:, 1]
+        )
+    })
+
+    # Testing
+    test_rows.append({
+        "Model": name,
+        **compute_metrics(
+            yte,
+            model.predict(Xte),
+            model.predict_proba(Xte)[:, 1]
+        )
+    })
+
+    # Probability raster
+    prob = np.full(flat.shape[0], np.nan, dtype=np.float32)
+    prob[valid] = model.predict_proba(flat_pca[valid])[:, 1]
+
+    with rasterio.open(f"{OUT_DIR}/FloodProb_{name}.tif", "w", **ref_meta) as dst:
+        dst.write(prob.reshape(ref_shape), 1)
+
+# ------------------------------------------------------------
+# 11. SAVE TABLE-3 & TABLE-4
+# ------------------------------------------------------------
+pd.DataFrame(train_rows).set_index("Model").round(2)\
+  .to_csv(f"{OUT_DIR}/Table3_Training_Performance.csv")
+
+pd.DataFrame(test_rows).set_index("Model").round(2)\
+  .to_csv(f"{OUT_DIR}/Table4_Testing_Performance.csv")
+
+# ------------------------------------------------------------
+# 12. FACTOR CONTRIBUTION (%) – CART (ORIGINAL VARIABLES)
+# ------------------------------------------------------------
+cart_factor = DecisionTreeClassifier(max_depth=5, random_state=42)
+cart_factor.fit(X, y)
+
+imp_pct = (cart_factor.feature_importances_ /
+           cart_factor.feature_importances_.sum()) * 100
+
+pd.DataFrame({
+    "Factor": features,
+    "Contribution_%": np.round(imp_pct, 2)
+}).sort_values("Contribution_%", ascending=False)\
+ .to_csv(f"{OUT_DIR}/Factor_Contribution_Percentage.csv", index=False)
+
+# ------------------------------------------------------------
+# 13. URBAN FLOOD VULNERABILITY MAPS (FIGURE-8 STYLE)
+# ------------------------------------------------------------
+def classify_vulnerability(p):
+    out = np.zeros(p.shape, dtype=np.uint8)
+    out[(p >= 0.00) & (p < 0.25)] = 1
+    out[(p >= 0.25) & (p < 0.50)] = 2
+    out[(p >= 0.50) & (p < 0.75)] = 3
+    out[(p >= 0.75) & (p <= 1.00)] = 4
+    return out
+
+for name in models.keys():
+    with rasterio.open(f"{OUT_DIR}/FloodProb_{name}.tif") as src:
+        prob = src.read(1)
+        meta = src.meta.copy()
+
+    vuln = classify_vulnerability(prob)
+    meta.update(dtype="uint8", nodata=0)
+
+    with rasterio.open(f"{OUT_DIR}/FloodVulnerability_{name}.tif", "w", **meta) as dst:
+        dst.write(vuln, 1)
+
+# ------------------------------------------------------------
+print("✅ FINAL SUCCESS: PCA | ML TIFFs | VULNERABILITY MAPS | CSVs GENERATED")
